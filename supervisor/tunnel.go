@@ -21,6 +21,7 @@ import (
 	cfdcrypto "github.com/cloudflare/cloudflared/crypto"
 	"github.com/cloudflare/cloudflared/edgediscovery"
 	"github.com/cloudflare/cloudflared/edgediscovery/allregions"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/features"
 	"github.com/cloudflare/cloudflared/ingress"
 	"github.com/cloudflare/cloudflared/ingress/origins"
@@ -46,6 +47,7 @@ type TunnelConfig struct {
 	Region             string
 	EdgeIPVersion      allregions.ConfigIPVersion
 	EdgeBindAddr       net.IP
+	EdgeDialer         edgetransport.Dialer
 	HAConnections      int
 	IsAutoupdated      bool
 	LBPool             string
@@ -527,7 +529,7 @@ func (e *EdgeTunnelServer) serveConnection(
 
 		connLog.Logger().Info().Msgf("Tunnel connection curve preferences: %v", tlsConfig.CurvePreferences)
 
-		edgeConn, err := edgediscovery.DialEdge(ctx, dialTimeout, tlsConfig, addr.TCP, e.edgeBindAddr)
+		edgeConn, err := edgediscovery.DialEdge(ctx, dialTimeout, tlsConfig, addr.TCP, e.edgeBindAddr, e.config.EdgeDialer)
 		if err != nil {
 			// Parent cancellation is shutdown, not an edge connectivity failure.
 			// The caller will observe ctx.Err and stop without applying retry policy.

@@ -118,6 +118,7 @@ var (
 		cfdflags.Region,
 		cfdflags.EdgeIpVersion,
 		cfdflags.EdgeBindAddress,
+		cfdflags.EdgeSOCKS5Proxy,
 		"cacert",
 		"hostname",
 		"id",
@@ -417,6 +418,10 @@ func StartServer(
 		log.Err(err).Msg("Couldn't start tunnel")
 		return err
 	}
+
+	// Route the auto-update check and download through the configured egress
+	// proxy (if any), matching the edge and bootstrap traffic.
+	updater.SetHTTPClient(tunnelConfig.EdgeDialer)
 	connectorID := tunnelConfig.ClientConfig.ConnectorID
 	precheckReports := diagnostic.NewPrecheckReportStore()
 
@@ -642,6 +647,11 @@ func tunnelFlags(shouldHide bool) []cli.Flag {
 			Usage:   "Bind to IP address for outgoing connections to Cloudflare Edge.",
 			EnvVars: []string{"TUNNEL_EDGE_BIND_ADDRESS"},
 			Hidden:  false,
+		}),
+		altsrc.NewStringFlag(&cli.StringFlag{
+			Name:    cfdflags.EdgeSOCKS5Proxy,
+			Usage:   "Route edge connections and edge DNS discovery through a SOCKS5 proxy, e.g. socks5://127.0.0.1:1080. Forces HTTP/2 edge transport (SOCKS5 does not forward UDP/QUIC).",
+			EnvVars: []string{"TUNNEL_EDGE_SOCKS5_PROXY"},
 		}),
 		altsrc.NewStringFlag(&cli.StringFlag{
 			Name:    cfdflags.CACert,

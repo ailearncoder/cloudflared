@@ -24,6 +24,7 @@ import (
 	"github.com/cloudflare/cloudflared/connection"
 	"github.com/cloudflare/cloudflared/credentials"
 	"github.com/cloudflare/cloudflared/edgediscovery/allregions"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/features"
 	"github.com/cloudflare/cloudflared/ingress"
 	"github.com/cloudflare/cloudflared/ingress/origins"
@@ -133,6 +134,41 @@ func prepareTunnelConfig(
 	featureSelector, err := features.NewFeatureSelector(ctx, namedTunnel.Credentials.AccountTag, c.StringSlice(flags.Features), isPostQuantumEnforced, log)
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "Failed to create feature selector")
+	}
+
+	// Configure egress proxy for edge connections and edge DNS discovery.
+	// EdgeDialer stays nil when no proxy is configured so the existing direct
+	// dial path (which honours --edge-bind-address) is unchanged.
+	proxyURL := c.String(flags.EdgeSOCKS5Proxy)
+	var edgeDialer edgetransport.Dialer
+	if proxyURL != "" || edgetransport.ProxyFromEnv() != "" {
+		var err error
+		edgeDialer, err = edgetransport.NewDialer(proxyURL, nil)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid %s: %w", flags.EdgeSOCKS5Proxy, err)
+		}
+		// The active resolver must match the configured egress path so edge DNS
+		// discovery follows the proxy as well. A DoH resolver dials 1.1.1.1
+		// through the same dialer (proxy or direct).
+		dohResolver := edgetransport.NewResolver(edgeDialer)
+		allregions.SetEdgeResolver(dohResolver)
+		// SOCKS5 proxies forward TCP only, so force HTTP/2 edge transport.
+		transportProtocol = connection.HTTP2.String()
+		log.Info().Str("proxy", proxyURL).Msg("Routing edge connections and DNS discovery through SOCKS5 proxy; forcing HTTP/2")
+
+		// Re-create the feature selector so the remote feature TXT record is
+		// also fetched through the proxy via DoH instead of system UDP DNS.
+		featureSelector, err = features.NewFeatureSelectorWithTXTLookup(
+			ctx,
+			namedTunnel.Credentials.AccountTag,
+			c.StringSlice(flags.Features),
+			isPostQuantumEnforced,
+			log,
+			dohResolver.LookupTXT,
+		)
+		if err != nil {
+			return nil, nil, errors.Wrap(err, "Failed to create feature selector")
+		}
 	}
 
 	clientConfig, err := client.NewConfig(info.Version(), info.OSArch(), featureSelector)
@@ -249,6 +285,7 @@ func prepareTunnelConfig(
 		Region:          resolvedRegion,
 		EdgeIPVersion:   edgeIPVersion,
 		EdgeBindAddr:    edgeBindAddr,
+		EdgeDialer:      edgeDialer,
 		HAConnections:   c.Int(flags.HaConnections),
 		IsAutoupdated:   c.Bool(flags.IsAutoUpdated),
 		LBPool:          c.String(flags.LBPool),

@@ -7,25 +7,31 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+
+	"github.com/cloudflare/cloudflared/edgetransport"
 )
 
-// DialEdge makes a TLS connection to a Cloudflare edge node
+// DialEdge makes a TLS connection to a Cloudflare edge node. When dialer is
+// non-nil it is used for the underlying TCP connection (e.g. a SOCKS5 proxy);
+// otherwise a direct connection is established, optionally bound to localIP.
 func DialEdge(
 	ctx context.Context,
 	timeout time.Duration,
 	tlsConfig *tls.Config,
 	edgeTCPAddr *net.TCPAddr,
 	localIP net.IP,
+	dialer edgetransport.Dialer,
 ) (net.Conn, error) {
 	// Inherit from parent context so we can cancel (Ctrl-C) while dialing
 	dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
 	defer dialCancel()
 
-	dialer := net.Dialer{}
-	if localIP != nil {
-		dialer.LocalAddr = &net.TCPAddr{IP: localIP, Port: 0}
+	var edgeConn net.Conn
+	var err error
+	if dialer == nil {
+		dialer = edgetransport.NewDirectDialer(localIP)
 	}
-	edgeConn, err := dialer.DialContext(dialCtx, "tcp", edgeTCPAddr.String())
+	edgeConn, err = dialer.DialContext(dialCtx, "tcp", edgeTCPAddr.String())
 	if err != nil {
 		return nil, newDialError(err, "DialContext error")
 	}

@@ -36,6 +36,20 @@ func NewFeatureSelector(ctx context.Context, accountTag string, cliFeatures []st
 	return newFeatureSelector(ctx, accountTag, logger, newDNSResolver(), cliFeatures, pq, defaultLookupFreq)
 }
 
+// NewFeatureSelectorWithTXTLookup creates a FeatureSelector whose remote
+// feature record is fetched via the provided TXT lookup function, so the
+// lookup can be routed through an egress proxy (e.g. DNS-over-HTTPS). When
+// lookup is nil, the default system DNS resolver is used.
+func NewFeatureSelectorWithTXTLookup(ctx context.Context, accountTag string, cliFeatures []string, pq bool, logger *zerolog.Logger, lookup func(context.Context, string) ([]string, error)) (FeatureSelector, error) {
+	var r resolver
+	if lookup == nil {
+		r = newDNSResolver()
+	} else {
+		r = &funcTXTResolver{lookup: lookup}
+	}
+	return newFeatureSelector(ctx, accountTag, logger, r, cliFeatures, pq, defaultLookupFreq)
+}
+
 type FeatureSelector interface {
 	Snapshot() FeatureSnapshot
 }
@@ -217,6 +231,26 @@ func (dr *dnsResolver) lookupRecord(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("no TXT record found for %s to determine which features to opt-in", featureSelectorHostname)
 	}
 
+	return []byte(records[0]), nil
+}
+
+// funcTXTResolver fetches the feature record through a caller-supplied TXT
+// lookup, allowing the query to be routed through a proxy (e.g. DoH).
+type funcTXTResolver struct {
+	lookup func(context.Context, string) ([]string, error)
+}
+
+func (r *funcTXTResolver) lookupRecord(ctx context.Context) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+
+	records, err := r.lookup(ctx, featureSelectorHostname)
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, fmt.Errorf("no TXT record found for %s to determine which features to opt-in", featureSelectorHostname)
+	}
 	return []byte(records[0]), nil
 }
 

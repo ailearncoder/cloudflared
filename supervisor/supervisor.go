@@ -15,6 +15,7 @@ import (
 	"github.com/cloudflare/cloudflared/client"
 	"github.com/cloudflare/cloudflared/connection"
 	"github.com/cloudflare/cloudflared/edgediscovery"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/orchestration"
 	v3 "github.com/cloudflare/cloudflared/quic/v3"
 	"github.com/cloudflare/cloudflared/retry"
@@ -106,6 +107,10 @@ func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrato
 	bootstrapClient, err := bootstrap.NewClientWithBaseURL(config.TunnelAPIURL, config.BootstrapBackoffRetries, log.Logger())
 	if err != nil {
 		return nil, fmt.Errorf("configure tunnel bootstrap: %w", err)
+	}
+
+	if provider, ok := config.EdgeDialer.(edgetransport.TransportProvider); ok {
+		bootstrapClient.SetTransport(provider.Transport())
 	}
 
 	edgeAddrHandler := NewIPAddrFallback(config.MaxEdgeAddrRetries)

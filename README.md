@@ -51,6 +51,12 @@ Once installed, you can authenticate `cloudflared` into your Cloudflare account 
 
 Want to test Cloudflare Tunnel before adding a website to Cloudflare? You can do so with TryCloudflare using the documentation [available here](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/).
 
+## Running through a SOCKS5 proxy
+
+In restricted networks you can route all of cloudflared's outbound traffic
+(edge connections, DNS discovery, and control-plane calls) through a SOCKS5
+proxy with `--edge-socks5-proxy`. See [docs/edge-socks5-proxy.md](docs/edge-socks5-proxy.md).
+
 ## Breaking Changes
 
 Removal of CLI flags, environment variables, configuration keys, or commands is a breaking

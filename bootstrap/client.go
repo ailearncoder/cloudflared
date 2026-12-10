@@ -66,6 +66,23 @@ func NewClient(endpoint string, maxBackoffRetries uint, log *zerolog.Logger) *Cl
 	return newClient(baseURL, maxBackoffRetries, log)
 }
 
+// NewClientWithHTTPClient creates a client whose requests are issued through
+// the provided *http.Client, so the bootstrap API call honours an egress proxy
+// when one is configured. When httpClient is nil the default client is used.
+func NewClientWithHTTPClient(endpoint string, maxBackoffRetries uint, log *zerolog.Logger, httpClient *http.Client) *Client {
+	c := NewClient(endpoint, maxBackoffRetries, log)
+	if httpClient != nil {
+		c.httpClient = httpClient
+	}
+	return c
+}
+
+// SetTransport configures the bootstrap transport before the first request.
+// Keep the client's timeout and redirect policy when using a proxy.
+func (c *Client) SetTransport(transport http.RoundTripper) {
+	c.httpClient.Transport = transport
+}
+
 // NewClientWithBaseURL creates a client targeting an explicit Tunnel API base
 // URL instead of selecting the default deployment from tunnel credentials.
 // maxBackoffRetries controls how far the retry delay can grow. Zero caps the

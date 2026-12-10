@@ -51,7 +51,7 @@ func TestDialEdgeEnforcesTLS13(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, uint16(tls.VersionTLS13), clientTLS.MinVersion)
 
-				conn, err := DialEdge(t.Context(), timeout, clientTLS, addr, nil)
+				conn, err := DialEdge(t.Context(), timeout, clientTLS, addr, nil, nil)
 				if conn != nil {
 					defer func() { _ = conn.Close() }()
 				}

@@ -57,6 +57,7 @@ type WorkersVersion struct {
 	targetPath   string
 	isCompressed bool
 	userMessage  string
+	httpClient   *http.Client
 }
 
 // NewWorkersVersion creates a new Version object. This is normally created by a WorkersService JSON checkin response
@@ -85,7 +86,7 @@ func (v *WorkersVersion) Apply() error {
 	os.Remove(newFilePath) //remove any failed updates before download
 
 	// download the file
-	if err := download(v.downloadURL, newFilePath, v.isCompressed); err != nil {
+	if err := downloadWithClient(v.downloadURL, newFilePath, v.isCompressed, v.httpClient); err != nil {
 		return err
 	}
 
@@ -155,8 +156,16 @@ func (v *WorkersVersion) UserMessage() string {
 
 // download the file from the link in the json
 func download(url, filepath string, isCompressed bool) error {
-	client := &http.Client{
-		Timeout: clientTimeout,
+	return downloadWithClient(url, filepath, isCompressed, nil)
+}
+
+// downloadWithClient downloads through the provided *http.Client so update
+// downloads also honour an egress proxy. A nil client uses the default.
+func downloadWithClient(url, filepath string, isCompressed bool, client *http.Client) error {
+	if client == nil {
+		client = &http.Client{
+			Timeout: clientTimeout,
+		}
 	}
 	resp, err := client.Get(url)
 

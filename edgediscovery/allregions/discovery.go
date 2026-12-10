@@ -34,6 +34,26 @@ var (
 	netLookupIP  = net.DefaultResolver.LookupIPAddr
 )
 
+// EdgeResolver abstracts the DNS lookups used during edge discovery so they can
+// be routed through a proxy. A nil EdgeResolver keeps the standard library
+// resolver (and the existing DoT fallback) for compatibility with tests and
+// non-proxied deployments.
+type EdgeResolver interface {
+	LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error)
+	LookupIP(ctx context.Context, host string) ([]net.IP, error)
+}
+
+// edgeResolver is the active resolver, set via SetEdgeResolver when a proxy is
+// configured. It is not guarded by a mutex because it is configured once at
+// startup before any edge connection begins.
+var edgeResolver EdgeResolver
+
+// SetEdgeResolver installs a custom resolver used for edge DNS discovery. It is
+// called during startup when egress traffic is routed through a proxy.
+func SetEdgeResolver(r EdgeResolver) {
+	edgeResolver = r
+}
+
 // ConfigIPVersion is the selection of IP versions from config
 type ConfigIPVersion int8
 
@@ -116,12 +136,21 @@ func EdgeDiscovery(ctx context.Context, log *zerolog.Logger, srvService string) 
 		Str("domain", "_"+srvService+"._"+srvProto+"."+srvName).
 		Msg("edge discovery: looking up edge SRV record")
 
-	_, addrs, err := netLookupSRV(ctx, srvService, srvProto, srvName)
+	lookupSRV := netLookupSRV
+	if edgeResolver != nil {
+		lookupSRV = edgeResolver.LookupSRV
+	}
+	_, addrs, err := lookupSRV(ctx, srvService, srvProto, srvName)
 	if err != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		_, fallbackAddrs, fallbackErr := fallbackLookupSRV(ctx, srvService, srvProto, srvName)
+		// A direct DoT fallback would bypass the configured proxy.
+		var fallbackAddrs []*net.SRV
+		var fallbackErr error
+		if edgeResolver == nil {
+			_, fallbackAddrs, fallbackErr = fallbackLookupSRV(ctx, srvService, srvProto, srvName)
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -175,8 +204,23 @@ func lookupSRVWithDOT(ctx context.Context, srvService string, srvProto string, s
 	return r.LookupSRV(ctx, srvService, srvProto, srvName)
 }
 
+func lookupEdgeIPs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if edgeResolver == nil {
+		return netLookupIP(ctx, host)
+	}
+	ips, err := edgeResolver.LookupIP(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]net.IPAddr, len(ips))
+	for i, ip := range ips {
+		addrs[i].IP = ip
+	}
+	return addrs, nil
+}
+
 func resolveSRV(ctx context.Context, srv *net.SRV) ([]*EdgeAddr, error) {
-	ips, err := netLookupIP(ctx, srv.Target)
+	ips, err := lookupEdgeIPs(ctx, srv.Target)
 	if err != nil {
 		return nil, errors.Wrapf(err, "Couldn't resolve SRV record %v", srv)
 	}

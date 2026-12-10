@@ -38,22 +38,34 @@ type WorkersService struct {
 	url            string
 	targetPath     string
 	opts           Options
+	httpClient     *http.Client
 }
 
 // NewWorkersService creates a new updater Service object.
 func NewWorkersService(currentVersion, url, targetPath string, opts Options) Service {
+	return NewWorkersServiceWithHTTPClient(currentVersion, url, targetPath, opts, nil)
+}
+
+// NewWorkersServiceWithHTTPClient creates an updater Service that issues its
+// update-check request through the provided *http.Client, so it honours an
+// egress proxy when one is configured. A nil client uses the default.
+func NewWorkersServiceWithHTTPClient(currentVersion, url, targetPath string, opts Options, httpClient *http.Client) Service {
 	return &WorkersService{
 		currentVersion: currentVersion,
 		url:            url,
 		targetPath:     targetPath,
 		opts:           opts,
+		httpClient:     httpClient,
 	}
 }
 
 // Check does a check in with the Workers API to get a new version update
 func (s *WorkersService) Check() (CheckResult, error) {
-	client := &http.Client{
-		Timeout: clientTimeout,
+	client := s.httpClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: clientTimeout,
+		}
 	}
 
 	req, err := http.NewRequest(http.MethodGet, s.url, nil)
@@ -98,5 +110,9 @@ func (s *WorkersService) Check() (CheckResult, error) {
 		versionToUpdate = v.Version
 	}
 
-	return NewWorkersVersion(v.URL, versionToUpdate, v.Checksum, s.targetPath, v.UserMessage, v.IsCompressed), nil
+	workersVersion := NewWorkersVersion(v.URL, versionToUpdate, v.Checksum, s.targetPath, v.UserMessage, v.IsCompressed)
+	if wv, ok := workersVersion.(*WorkersVersion); ok {
+		wv.httpClient = s.httpClient
+	}
+	return workersVersion, nil
 }

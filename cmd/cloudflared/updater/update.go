@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +19,7 @@ import (
 	cfdflags "github.com/cloudflare/cloudflared/cmd/cloudflared/flags"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/inits"
 	"github.com/cloudflare/cloudflared/config"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/logger"
 )
 
@@ -36,7 +38,19 @@ const (
 var (
 	buildInfo              *cliutil.BuildInfo
 	BuiltForPackageManager = ""
+
+	// proxyHTTPClient is set at startup when edge traffic is routed through an
+	// egress proxy. It is used by the update check and download so they honour
+	// the same proxy. It is configured once before the update goroutine starts.
+	proxyHTTPClient *http.Client
 )
+
+// SetHTTPClient installs the *http.Client used for update checks and downloads.
+// When d is nil or a direct dialer, it clears any previous value so the default
+// client (which honours HTTP(S)_PROXY) is used.
+func SetHTTPClient(d edgetransport.Dialer) {
+	proxyHTTPClient = edgetransport.HTTPClient(d)
+}
 
 // BinaryUpdated implements ExitCoder interface, the app will exit with status code 11
 // https://pkg.go.dev/github.com/urfave/cli/v2?tab=doc#ExitCoder
@@ -104,8 +118,9 @@ func CheckForUpdate(options updateOptions) (CheckResult, error) {
 		cfdPath = encodeWindowsPath(cfdPath)
 	}
 
-	s := NewWorkersService(buildInfo.CloudflaredVersion, url, cfdPath, Options{IsBeta: options.isBeta,
-		IsForced: options.isForced, RequestedVersion: options.intendedVersion})
+	s := NewWorkersServiceWithHTTPClient(buildInfo.CloudflaredVersion, url, cfdPath,
+		Options{IsBeta: options.isBeta, IsForced: options.isForced, RequestedVersion: options.intendedVersion},
+		proxyHTTPClient)
 
 	return s.Check()
 }

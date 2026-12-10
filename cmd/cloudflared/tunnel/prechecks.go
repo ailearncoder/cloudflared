@@ -41,7 +41,7 @@ func scheduleStartupPrechecks(
 	}
 	dialers := prechecks.RunDialers{
 		DNSResolver:      &prechecks.EdgeDNSResolver{Log: log},
-		TCPDialer:        &prechecks.EdgeTCPDialer{},
+		TCPDialer:        &prechecks.EdgeTCPDialer{Dialer: tunnelConfig.EdgeDialer},
 		QUICDialer:       &prechecks.EdgeQUICDialer{},
 		ManagementDialer: &prechecks.NetManagementDialer{},
 	}

@@ -18,6 +18,7 @@ import (
 	cfdcrypto "github.com/cloudflare/cloudflared/crypto"
 	edgedial "github.com/cloudflare/cloudflared/edgediscovery"
 	"github.com/cloudflare/cloudflared/edgediscovery/allregions"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/features"
 	cfdquic "github.com/cloudflare/cloudflared/quic"
 	"github.com/cloudflare/cloudflared/tlsconfig"
@@ -76,7 +77,11 @@ func (r *EdgeDNSResolver) Resolve(ctx context.Context, region string) ([][]*allr
 	return allregions.EdgeDiscovery(ctx, r.Log, allregions.RegionalServiceName(region))
 }
 
-type EdgeTCPDialer struct{}
+// EdgeTCPDialer dials edge TCP connections, optionally through an egress
+// proxy when Dialer is set.
+type EdgeTCPDialer struct {
+	Dialer edgetransport.Dialer
+}
 
 func (d *EdgeTCPDialer) DialEdge(
 	ctx context.Context,
@@ -85,7 +90,7 @@ func (d *EdgeTCPDialer) DialEdge(
 	addr *net.TCPAddr,
 	localIP net.IP,
 ) (net.Conn, error) {
-	return edgedial.DialEdge(ctx, timeout, tlsConfig, addr, localIP)
+	return edgedial.DialEdge(ctx, timeout, tlsConfig, addr, localIP, d.Dialer)
 }
 
 type EdgeQUICDialer struct{}

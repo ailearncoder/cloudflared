@@ -78,6 +78,10 @@ const (
 	// Features is the command line flag to opt into various features that are still being developed or tested
 	Features = "features"
 
+	// EdgeSOCKS5Proxy is the command line flag to route all edge-facing traffic
+	// (TCP edge connections and DNS discovery) through a SOCKS5 proxy.
+	EdgeSOCKS5Proxy = "edge-socks5-proxy"
+
 	// EdgeIpVersion is the command line flag to set the Cloudflare Edge IP address version to connect with
 	EdgeIpVersion = "edge-ip-version"
 
