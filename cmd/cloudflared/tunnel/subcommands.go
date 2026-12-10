@@ -149,6 +149,11 @@ var (
 		EnvVars: []string{"TUNNEL_TRANSPORT_PROTOCOL"},
 		Hidden:  true,
 	})
+	edgeSocks5ProxyFlag = altsrc.NewStringFlag(&cli.StringFlag{
+		Name:    flags.EdgeSOCKS5Proxy,
+		Usage:   "Route edge connections and edge DNS discovery through a SOCKS5 proxy, e.g. socks5://127.0.0.1:1080. Forces HTTP/2 edge transport (SOCKS5 does not forward UDP/QUIC).",
+		EnvVars: []string{"TUNNEL_EDGE_SOCKS5_PROXY"},
+	})
 	sortInfoByFlag = &cli.StringFlag{
 		Name:    "sort-by",
 		Value:   "createdAt",
@@ -729,6 +734,7 @@ func buildRunCommand() *cli.Command {
 		icmpv6SrcFlag,
 		maxActiveFlowsFlag,
 		dnsResolverAddrsFlag,
+		edgeSocks5ProxyFlag,
 	}
 	cliFlags = append(cliFlags, configureProxyFlags(false)...)
 	return &cli.Command{
