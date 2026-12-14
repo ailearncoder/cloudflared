@@ -1,6 +1,7 @@
 package token
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
 	"github.com/shirou/gopsutil/v4/process"
+
+	"github.com/cloudflare/cloudflared/edgetransport"
 )
 
 const (
@@ -324,18 +327,30 @@ func Init(version string) {
 // it appends the full url as the redirect URL to the access cli request if opening the browser.
 // The FedRAMP token transfer relay is used when forceFedramp is set or appInfo.AuthDomain is a FedRAMP auth domain.
 func FetchTokenWithRedirect(appURL *url.URL, appInfo *AppInfo, autoClose bool, forceFedramp bool, log *zerolog.Logger) (string, error) {
-	return getToken(appURL, appInfo, false, autoClose, forceFedramp, log)
+	return FetchTokenWithRedirectContext(context.Background(), appURL, appInfo, autoClose, forceFedramp, log)
+}
+
+// FetchTokenWithRedirectContext is FetchTokenWithRedirect using ctx for its
+// outbound authentication requests.
+func FetchTokenWithRedirectContext(ctx context.Context, appURL *url.URL, appInfo *AppInfo, autoClose bool, forceFedramp bool, log *zerolog.Logger) (string, error) {
+	return getToken(ctx, appURL, appInfo, false, autoClose, forceFedramp, log)
 }
 
 // FetchToken will either load a stored token or generate a new one
 // it appends the host of the appURL as the redirect URL to the access cli request if opening the browser.
 // The FedRAMP token transfer relay is used when forceFedramp is set or appInfo.AuthDomain is a FedRAMP auth domain.
 func FetchToken(appURL *url.URL, appInfo *AppInfo, autoClose bool, forceFedramp bool, log *zerolog.Logger) (string, error) {
-	return getToken(appURL, appInfo, true, autoClose, forceFedramp, log)
+	return FetchTokenContext(context.Background(), appURL, appInfo, autoClose, forceFedramp, log)
+}
+
+// FetchTokenContext is FetchToken using ctx for its outbound authentication
+// requests.
+func FetchTokenContext(ctx context.Context, appURL *url.URL, appInfo *AppInfo, autoClose bool, forceFedramp bool, log *zerolog.Logger) (string, error) {
+	return getToken(ctx, appURL, appInfo, true, autoClose, forceFedramp, log)
 }
 
 // getToken will either load a stored token or generate a new one
-func getToken(appURL *url.URL, appInfo *AppInfo, useHostOnly bool, autoClose bool, forceFedramp bool, log *zerolog.Logger) (string, error) {
+func getToken(ctx context.Context, appURL *url.URL, appInfo *AppInfo, useHostOnly bool, autoClose bool, forceFedramp bool, log *zerolog.Logger) (string, error) {
 	if token, err := GetAppTokenIfExists(appInfo); token != "" && err == nil {
 		return token, nil
 	}
@@ -374,7 +389,7 @@ func getToken(appURL *url.URL, appInfo *AppInfo, useHostOnly bool, autoClose boo
 		orgToken, orgTokenErr = GetOrgTokenIfExists(appInfo.AuthDomain)
 	}
 	if orgTokenErr == nil {
-		if appToken, exchangeErr := exchangeOrgToken(appURL, orgToken); exchangeErr != nil {
+		if appToken, exchangeErr := exchangeOrgToken(ctx, appURL, orgToken); exchangeErr != nil {
 			log.Debug().Msgf("failed to exchange org token for app token: %s", exchangeErr)
 		} else {
 			// generate app path
@@ -389,18 +404,18 @@ func getToken(appURL *url.URL, appInfo *AppInfo, useHostOnly bool, autoClose boo
 		log.Debug().Msg("Detected FedRAMP Access auth domain; using FedRAMP token transfer relay")
 		isFedramp = true
 	}
-	return getTokensFromEdge(appURL, appInfo.AppAUD, appTokenPath, orgTokenPath, useHostOnly, autoClose, isFedramp, log)
+	return getTokensFromEdge(ctx, appURL, appInfo.AppAUD, appTokenPath, orgTokenPath, useHostOnly, autoClose, isFedramp, log)
 }
 
 // getTokensFromEdge will attempt to use the transfer service to retrieve an app and org token, save them to disk,
 // and return the app token.
-func getTokensFromEdge(appURL *url.URL, appAUD, appTokenPath, orgTokenPath string, useHostOnly bool, autoClose bool, isFedramp bool, log *zerolog.Logger) (string, error) {
+func getTokensFromEdge(ctx context.Context, appURL *url.URL, appAUD, appTokenPath, orgTokenPath string, useHostOnly bool, autoClose bool, isFedramp bool, log *zerolog.Logger) (string, error) {
 	// If no org token exists or if it couldn't be exchanged for an app token, then run the transfer service flow.
 
 	// this weird parameter is the resource name (token) and the key/value
 	// we want to send to the transfer service. the key is token and the value
 	// is blank (basically just the id generated in the transfer service)
-	resourceData, err := RunTransfer(appURL, appAUD, keyName, keyName, "", true, useHostOnly, autoClose, isFedramp, log, appTokenPath+".url")
+	resourceData, err := runTransfer(ctx, appURL, appAUD, keyName, keyName, "", true, useHostOnly, autoClose, isFedramp, log, appTokenPath+".url")
 	if err != nil {
 		return "", errors.Wrap(err, "failed to run transfer service")
 	}
@@ -428,8 +443,13 @@ func getTokensFromEdge(appURL *url.URL, appAUD, appTokenPath, orgTokenPath strin
 // against the account's public keys (fetched from the auth domain's JWKS
 // endpoint) to prevent an attacker-controlled server from spoofing app identity.
 func GetAppInfo(reqURL *url.URL) (*AppInfo, error) {
+	return GetAppInfoContext(context.Background(), reqURL)
+}
+
+// GetAppInfoContext is GetAppInfo using ctx for its outbound requests.
+func GetAppInfoContext(ctx context.Context, reqURL *url.URL) (*AppInfo, error) {
 	// Fetch the metadata JWT from the edge (no redirects followed).
-	rawJWT, err := fetchMetadataJWT(reqURL.String())
+	rawJWT, err := fetchMetadataJWT(ctx, reqURL.String())
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +467,7 @@ func GetAppInfo(reqURL *url.URL) (*AppInfo, error) {
 	}
 
 	// Verify the JWT signature against the JWKS (with disk cache + retry).
-	claims, err := verifyMetadataWithRetry(rawJWT, authDomain)
+	claims, err := verifyMetadataWithRetry(ctx, rawJWT, authDomain)
 	if err != nil {
 		return nil, fmt.Errorf("metadata JWT verification failed: %w", err)
 	}
@@ -483,15 +503,16 @@ func GetAppInfo(reqURL *url.URL) (*AppInfo, error) {
 // fetchMetadataJWT sends a HEAD request to reqURL with the metadata request
 // header and returns the raw JWT string from the response. No redirects are
 // followed.
-func fetchMetadataJWT(reqURL string) (string, error) {
+func fetchMetadataJWT(ctx context.Context, reqURL string) (string, error) {
 	client := &http.Client{
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: time.Second * 7,
+		Timeout:   time.Second * 7,
+		Transport: edgetransport.HTTPTransport(ctx),
 	}
 
-	req, err := http.NewRequest("HEAD", reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, reqURL, nil)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create app info request")
 	}
@@ -555,15 +576,16 @@ func handleRedirects(req *http.Request, via []*http.Request, orgToken string) er
 
 // exchangeOrgToken attaches an org token to a request to the appURL and returns an app token. This uses the Access SSO
 // flow to automatically generate and return an app token without the login page.
-func exchangeOrgToken(appURL *url.URL, orgToken string) (string, error) {
+func exchangeOrgToken(ctx context.Context, appURL *url.URL, orgToken string) (string, error) {
 	client := &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return handleRedirects(req, via, orgToken)
 		},
-		Timeout: time.Second * 7,
+		Timeout:   time.Second * 7,
+		Transport: edgetransport.HTTPTransport(ctx),
 	}
 
-	appTokenRequest, err := http.NewRequest("HEAD", appURL.String(), nil)
+	appTokenRequest, err := http.NewRequestWithContext(ctx, http.MethodHead, appURL.String(), nil)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create app token request")
 	}

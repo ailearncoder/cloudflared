@@ -1,6 +1,8 @@
 package carrier
 
 import (
+	"context"
+	"crypto/tls"
 	"io"
 	"net/http"
 	"net/http/httputil"
@@ -9,6 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog"
 
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/stream"
 	"github.com/cloudflare/cloudflared/token"
 	cfwebsocket "github.com/cloudflare/cloudflared/websocket"
@@ -18,19 +21,24 @@ import (
 // This implements the functions for glider proxy (sock5) and the carrier interface
 type Websocket struct {
 	log *zerolog.Logger
+	ctx context.Context
 }
 
 // NewWSConnection returns a new connection object
 func NewWSConnection(log *zerolog.Logger) Connection {
-	return &Websocket{
-		log: log,
-	}
+	return NewWSConnectionContext(context.Background(), log)
+}
+
+// NewWSConnectionContext creates a WebSocket connection with ctx for dialing
+// and Access authentication.
+func NewWSConnectionContext(ctx context.Context, log *zerolog.Logger) Connection {
+	return &Websocket{log: log, ctx: ctx}
 }
 
 // ServeStream will create a Websocket client stream connection to the edge
 // it blocks and writes the raw data from conn over the tunnel
 func (ws *Websocket) ServeStream(options *StartOptions, conn io.ReadWriter) error {
-	wsConn, err := createWebsocketStream(options, ws.log)
+	wsConn, err := createWebsocketStream(ws.ctx, options, ws.log)
 	if err != nil {
 		ws.log.Err(err).Str(LogFieldOriginURL, options.OriginURL).Msg("failed to connect to origin")
 		return err
@@ -44,8 +52,8 @@ func (ws *Websocket) ServeStream(options *StartOptions, conn io.ReadWriter) erro
 // createWebsocketStream will create a WebSocket connection to stream data over
 // It also handles redirects from Access and will present that flow if
 // the token is not present on the request
-func createWebsocketStream(options *StartOptions, log *zerolog.Logger) (*cfwebsocket.GorillaConn, error) {
-	req, err := http.NewRequest(http.MethodGet, options.OriginURL, nil)
+func createWebsocketStream(ctx context.Context, options *StartOptions, log *zerolog.Logger) (*cfwebsocket.GorillaConn, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, options.OriginURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -60,27 +68,20 @@ func createWebsocketStream(options *StartOptions, log *zerolog.Logger) (*cfwebso
 	}
 	log.Debug().Msgf("Websocket request: %s", string(dump))
 
-	dialer := &websocket.Dialer{
-		TLSClientConfig: options.TLSClientConfig,
-		Proxy:           http.ProxyFromEnvironment,
-	}
+	dialer := websocketDialer(ctx, options)
 	wsConn, resp, err := clientConnect(req, dialer)
 	defer closeRespBody(resp)
 
 	if err != nil && IsAccessResponse(resp) {
 		// Only get Access app info if we know the origin is protected by Access
-		originReq, err := http.NewRequest(http.MethodGet, options.OriginURL, nil)
+		appInfo, err := token.GetAppInfoContext(ctx, req.URL)
 		if err != nil {
 			return nil, err
 		}
+		authOptions := *options
+		authOptions.AppInfo = appInfo
 
-		appInfo, err := token.GetAppInfo(originReq.URL)
-		if err != nil {
-			return nil, err
-		}
-		options.AppInfo = appInfo
-
-		wsConn, err = createAccessAuthenticatedStream(options, log)
+		wsConn, err = createAccessAuthenticatedStream(ctx, &authOptions, log, dialer)
 		if err != nil {
 			return nil, err
 		}
@@ -119,18 +120,36 @@ func websocketHeaders(req *http.Request) http.Header {
 // the connection. The response body may not contain the entire response and does
 // not need to be closed by the application.
 func clientConnect(req *http.Request, dialler *websocket.Dialer) (*websocket.Conn, *http.Response, error) {
-	req.URL.Scheme = changeRequestScheme(req.URL)
+	wsURL := *req.URL
+	wsURL.Scheme = changeRequestScheme(&wsURL)
 	wsHeaders := websocketHeaders(req)
 	if dialler == nil {
 		dialler = &websocket.Dialer{
 			Proxy: http.ProxyFromEnvironment,
 		}
 	}
-	conn, response, err := dialler.Dial(req.URL.String(), wsHeaders)
+	conn, response, err := dialler.DialContext(req.Context(), wsURL.String(), wsHeaders)
 	if err != nil {
 		return nil, response, err
 	}
 	return conn, response, nil
+}
+
+func websocketDialer(ctx context.Context, options *StartOptions) *websocket.Dialer {
+	dialer := &websocket.Dialer{
+		TLSClientConfig: options.TLSClientConfig,
+		Proxy:           http.ProxyFromEnvironment,
+	}
+	if transport, ok := edgetransport.HTTPTransport(ctx).(*http.Transport); ok {
+		dialer.Proxy = transport.Proxy
+		dialer.NetDialContext = transport.DialContext
+		if transport.Proxy != nil {
+			// An HTTPS proxy has its own TLS identity. Origin-specific TLS
+			// settings apply only inside the CONNECT tunnel.
+			dialer.NetDialTLSContext = (&tls.Dialer{}).DialContext
+		}
+	}
+	return dialer
 }
 
 // changeRequestScheme is needed as the gorilla websocket library requires the ws scheme.
@@ -153,8 +172,8 @@ func changeRequestScheme(reqURL *url.URL) string {
 // this probably means the token in storage is invalid (expired/revoked). If that
 // happens it deletes the token and runs the connection again, so the user can
 // login again and generate a new one.
-func createAccessAuthenticatedStream(options *StartOptions, log *zerolog.Logger) (*websocket.Conn, error) {
-	wsConn, resp, err := createAccessWebSocketStream(options, log)
+func createAccessAuthenticatedStream(ctx context.Context, options *StartOptions, log *zerolog.Logger, dialer *websocket.Dialer) (*websocket.Conn, error) {
+	wsConn, resp, err := createAccessWebSocketStream(ctx, options, log, dialer)
 	defer closeRespBody(resp)
 	if err == nil {
 		return wsConn, nil
@@ -168,7 +187,7 @@ func createAccessAuthenticatedStream(options *StartOptions, log *zerolog.Logger)
 	if err := token.RemoveTokenIfExists(options.AppInfo); err != nil {
 		return nil, err
 	}
-	wsConn, resp, err = createAccessWebSocketStream(options, log)
+	wsConn, resp, err = createAccessWebSocketStream(ctx, options, log, dialer)
 	defer closeRespBody(resp)
 	if err != nil {
 		return nil, err
@@ -178,8 +197,8 @@ func createAccessAuthenticatedStream(options *StartOptions, log *zerolog.Logger)
 }
 
 // createAccessWebSocketStream builds an Access request and makes a connection
-func createAccessWebSocketStream(options *StartOptions, log *zerolog.Logger) (*websocket.Conn, *http.Response, error) {
-	req, err := BuildAccessRequest(options, log)
+func createAccessWebSocketStream(ctx context.Context, options *StartOptions, log *zerolog.Logger, dialer *websocket.Dialer) (*websocket.Conn, *http.Response, error) {
+	req, err := BuildAccessRequestContext(ctx, options, log)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -190,7 +209,7 @@ func createAccessWebSocketStream(options *StartOptions, log *zerolog.Logger) (*w
 	}
 	log.Debug().Msgf("Access Websocket request: %s", string(dump))
 
-	conn, resp, err := clientConnect(req, nil)
+	conn, resp, err := clientConnect(req, dialer)
 
 	if resp != nil {
 		r, err := httputil.DumpResponse(resp, true)

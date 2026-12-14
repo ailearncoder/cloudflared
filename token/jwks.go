@@ -1,6 +1,7 @@
 package token
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
+
+	"github.com/cloudflare/cloudflared/edgetransport"
 )
 
 const (
@@ -103,8 +106,9 @@ func isFedAuthDomain(authDomain string) bool {
 	return strings.HasSuffix(parsed.Hostname(), fedAccessDomainSuffix)
 }
 
-// fetchJWKS fetches the JWKS from the auth domain's certs endpoint over HTTPS.
-func fetchJWKS(authDomain url.URL) (*jose.JSONWebKeySet, error) {
+// fetchJWKS fetches the JWKS from the auth domain's certs endpoint over
+// HTTPS using ctx for proxy-aware dialing.
+func fetchJWKS(ctx context.Context, authDomain url.URL) (*jose.JSONWebKeySet, error) {
 	jwksURL := authDomain
 	jwksURL.Path = accessCertPath
 
@@ -112,9 +116,14 @@ func fetchJWKS(authDomain url.URL) (*jose.JSONWebKeySet, error) {
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: time.Second * 10,
+		Timeout:   time.Second * 10,
+		Transport: edgetransport.HTTPTransport(ctx),
 	}
-	resp, err := client.Get(jwksURL.String()) // nolint: gosec
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("create JWKS request: %w", err)
+	}
+	resp, err := client.Do(req) // nolint: gosec
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to fetch JWKS from %s", jwksURL.String())
 	}
@@ -218,14 +227,14 @@ func writeJWKSCache(authDomain url.URL, keySet *jose.JSONWebKeySet) error {
 // getJWKSWithCache returns a TTL-fresh cache entry or fetches fresh keys. Cache
 // errors are logged and degraded; a zero cachedAt means the keys were fetched
 // during this call and must not trigger an immediate verification retry.
-func getJWKSWithCache(authDomain url.URL) (*jose.JSONWebKeySet, time.Time, error) {
+func getJWKSWithCache(ctx context.Context, authDomain url.URL) (*jose.JSONWebKeySet, time.Time, error) {
 	cached, cachedAt, cacheErr := getCachedJWKS(authDomain)
 	if cacheErr != nil {
 		log.Debug().Err(cacheErr).Msg("failed to read JWKS cache; fetching fresh keys")
 	} else if cached != nil && len(cached.Keys) > 0 && time.Since(cachedAt) <= jwksCacheTTL {
 		return cached, cachedAt, nil
 	}
-	keySet, err := fetchJWKS(authDomain)
+	keySet, err := fetchJWKS(ctx, authDomain)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -237,8 +246,8 @@ func getJWKSWithCache(authDomain url.URL) (*jose.JSONWebKeySet, time.Time, error
 
 // verifyMetadataWithRetry verifies the metadata JWT against JWKS. A failed
 // verification retries once only when the cached keys are old enough to refresh.
-func verifyMetadataWithRetry(rawJWT string, authDomain url.URL) (*metadataClaims, error) {
-	keySet, cachedAt, err := getJWKSWithCache(authDomain)
+func verifyMetadataWithRetry(ctx context.Context, rawJWT string, authDomain url.URL) (*metadataClaims, error) {
+	keySet, cachedAt, err := getJWKSWithCache(ctx, authDomain)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +261,7 @@ func verifyMetadataWithRetry(rawJWT string, authDomain url.URL) (*metadataClaims
 	}
 
 	// Verification failed; this could be key rotation. Re-fetch JWKS and retry.
-	keySet, fetchErr := fetchJWKS(authDomain)
+	keySet, fetchErr := fetchJWKS(ctx, authDomain)
 	if fetchErr != nil {
 		return nil, fmt.Errorf("metadata JWT verification failed (%v) and JWKS refresh also failed: %w", err, fetchErr)
 	}

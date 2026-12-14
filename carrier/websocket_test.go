@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -17,8 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/websocket"
 
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/hello"
 	"github.com/cloudflare/cloudflared/tlsconfig"
+	"github.com/cloudflare/cloudflared/token"
 	cfwebsocket "github.com/cloudflare/cloudflared/websocket"
 )
 
@@ -122,4 +125,51 @@ func TestWebsocketWrapper(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, n)
 	require.Equal(t, "bc", string(buf[:n]))
+}
+
+func TestWebsocketAccessMetadataUsesProxy(t *testing.T) {
+	t.Parallel()
+
+	const origin = "app.example.invalid"
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodConnect:
+			assert.Equal(t, origin+":80", r.Host)
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := buf.WriteString("HTTP/1.1 200 Connection established\r\n\r\n"); !assert.NoError(t, err) || !assert.NoError(t, buf.Flush()) {
+				return
+			}
+			upgrade, err := http.ReadRequest(buf.Reader)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer func() { _ = upgrade.Body.Close() }()
+			assert.Equal(t, "websocket", upgrade.Header.Get("Upgrade"))
+			_, err = fmt.Fprintf(buf, "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com%s\r\nContent-Length: 0\r\n\r\n", token.AccessLoginWorkerPath)
+			assert.NoError(t, err)
+			assert.NoError(t, buf.Flush())
+		case http.MethodHead:
+			assert.Equal(t, origin, r.URL.Host)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected proxy request method %s", r.Method)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer proxy.Close()
+
+	transport, err := edgetransport.NewHTTPTransport(proxy.URL)
+	require.NoError(t, err)
+	defer transport.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx = edgetransport.WithHTTPTransport(ctx, transport)
+	log := zerolog.Nop()
+	_, err = createWebsocketStream(ctx, &StartOptions{OriginURL: "http://" + origin}, &log)
+	require.ErrorContains(t, err, "failed to find Access application")
 }

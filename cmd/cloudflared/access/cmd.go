@@ -1,12 +1,14 @@
 package access
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/cloudflare/cloudflared/carrier"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	cfdflags "github.com/cloudflare/cloudflared/cmd/cloudflared/flags"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	"github.com/cloudflare/cloudflared/logger"
 	"github.com/cloudflare/cloudflared/sshgen"
 	"github.com/cloudflare/cloudflared/token"
@@ -80,10 +83,13 @@ func Commands() []*cli.Command {
 			Aliases:  []string{"forward"},
 			Category: "Access",
 			Usage:    "access <subcommand>",
-			Flags: []cli.Flag{&cli.BoolFlag{
-				Name:  fedrampFlag,
-				Usage: "Force the FedRAMP token transfer relay for Access authentication. Not usually needed: cloudflared selects it automatically when the application's verified auth domain is a FedRAMP domain (*.fed.cloudflareaccess.com).",
-			}},
+			Flags: []cli.Flag{
+				&cli.BoolFlag{
+					Name:  fedrampFlag,
+					Usage: "Force the FedRAMP token transfer relay for Access authentication. Not usually needed: cloudflared selects it automatically when the application's verified auth domain is a FedRAMP domain (*.fed.cloudflareaccess.com).",
+				},
+				newAccessProxyFlag(accessProxyEnv),
+			},
 			Description: `Cloudflare Access protects internal resources by securing, authenticating and monitoring access
 			per-user and by application. With Cloudflare Access, only authenticated users with the required permissions are
 			able to reach sensitive resources. The commands provided here allow you to interact with Access protected
@@ -100,6 +106,7 @@ func Commands() []*cli.Command {
 					scoped to your identity, the application you intend to reach, and valid for a session duration set by your
 					administrator. cloudflared stores the token in local storage.`,
 					Flags: []cli.Flag{
+						newAccessProxyFlag(),
 						&cli.BoolFlag{
 							Name:    loginQuietFlag,
 							Aliases: []string{"q"},
@@ -121,7 +128,7 @@ func Commands() []*cli.Command {
 				{
 					Name:   "curl",
 					Action: cliutil.Action(curl),
-					Usage:  "curl [--allow-request, -ar] <url> [<curl args>...]",
+					Usage:  "curl [--allow-request, -ar] [--edge-socks5-proxy <proxy-url>] <url> [<curl args>...]",
 					Description: `The curl subcommand wraps curl and automatically injects the JWT into a cf-access-token
 					header when using curl to reach an application behind Access.`,
 					ArgsUsage:       "allow-request will allow the curl request to continue even if the jwt is not present.",
@@ -134,6 +141,7 @@ func Commands() []*cli.Command {
 					ArgsUsage:   "url of Access application",
 					Description: `The token subcommand produces a JWT which can be used to authenticate requests.`,
 					Flags: []cli.Flag{
+						newAccessProxyFlag(),
 						&cli.StringFlag{
 							Name: appURLFlag,
 						},
@@ -204,6 +212,7 @@ func Commands() []*cli.Command {
 							Hidden: true,
 							Usage:  "Writes up-to the max provided stream payloads to the logger as debug statements.",
 						},
+						newAccessProxyFlag(),
 					},
 				},
 				{
@@ -228,6 +237,7 @@ func Commands() []*cli.Command {
 					Usage:       "",
 					Description: `Generates a short lived certificate for given hostname`,
 					Flags: []cli.Flag{
+						newAccessProxyFlag(),
 						&cli.StringFlag{
 							Name:  sshHostnameFlag,
 							Usage: "specify the hostname of your application.",
@@ -241,11 +251,15 @@ func Commands() []*cli.Command {
 
 // login pops up the browser window to do the actual login and JWT generation
 func login(c *cli.Context) error {
-	err := sentry.Init(sentry.ClientOptions{
+	accessCtx, err := newAccessContext(c.Context, accessProxyURL(c))
+	if err != nil {
+		return err
+	}
+
+	if err := sentry.Init(sentry.ClientOptions{
 		Dsn:     sentryDSN,
 		Release: c.App.Version,
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
@@ -257,12 +271,12 @@ func login(c *cli.Context) error {
 		return err
 	}
 
-	appInfo, err := token.GetAppInfo(appURL)
+	appInfo, err := token.GetAppInfoContext(accessCtx, appURL)
 	if err != nil {
 		return err
 	}
 
-	if err := verifyTokenAtEdge(appURL, appInfo, c, log); err != nil {
+	if err := verifyTokenAtEdge(accessCtx, appURL, appInfo, c, log); err != nil {
 		log.Err(err).Msg("Could not verify token")
 		return err
 	}
@@ -297,11 +311,10 @@ func login(c *cli.Context) error {
 
 // curl provides a wrapper around curl, passing Access JWT along in request
 func curl(c *cli.Context) error {
-	err := sentry.Init(sentry.ClientOptions{
+	if err := sentry.Init(sentry.ClientOptions{
 		Dsn:     sentryDSN,
 		Release: c.App.Version,
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	log := logger.CreateLoggerFromContext(c, logger.EnableTerminalLog)
@@ -313,18 +326,39 @@ func curl(c *cli.Context) error {
 	}
 
 	cmdArgs, allowRequest := parseAllowRequest(args.Slice())
+	cmdArgs, proxyURL, err := parseCurlProxy(cmdArgs, accessProxyURL(c))
+	if err != nil {
+		return err
+	}
+	accessCtx, err := newAccessContext(c.Context, proxyURL)
+	if err != nil {
+		return err
+	}
 	appURL, err := getAppURL(cmdArgs, log)
 	if err != nil {
 		return err
 	}
 
-	appInfo, err := token.GetAppInfo(appURL)
+	appInfo, err := token.GetAppInfoContext(accessCtx, appURL)
 	if err != nil {
 		return err
 	}
 
+	optionEnd := slices.Index(cmdArgs, "--")
+	if optionEnd < 0 {
+		optionEnd = len(cmdArgs)
+	}
+	if proxyURL != "" {
+		proxyArgs, err := curlProxyArgs(proxyURL)
+		if err != nil {
+			return err
+		}
+		cmdArgs = slices.Insert(cmdArgs, optionEnd, proxyArgs...)
+		optionEnd += len(proxyArgs)
+	}
+
 	// Verify that the existing token is still good; if not fetch a new one
-	if err := verifyTokenAtEdge(appURL, appInfo, c, log); err != nil {
+	if err := verifyTokenAtEdge(accessCtx, appURL, appInfo, c, log); err != nil {
 		log.Err(err).Msg("Could not verify token")
 		return err
 	}
@@ -335,15 +369,14 @@ func curl(c *cli.Context) error {
 			log.Info().Msg("You don't have an Access token set. Please run access token <access application> to fetch one.")
 			return run("curl", cmdArgs...)
 		}
-		tok, err = token.FetchToken(appURL, appInfo, c.Bool(cfdflags.AutoCloseInterstitial), c.Bool(fedrampFlag), log)
+		tok, err = token.FetchTokenContext(accessCtx, appURL, appInfo, c.Bool(cfdflags.AutoCloseInterstitial), c.Bool(fedrampFlag), log)
 		if err != nil {
 			log.Err(err).Msg("Failed to refresh token")
 			return err
 		}
 	}
 
-	cmdArgs = append(cmdArgs, "-H")
-	cmdArgs = append(cmdArgs, fmt.Sprintf("%s: %s", carrier.CFAccessTokenHeader, tok))
+	cmdArgs = slices.Insert(cmdArgs, optionEnd, "-H", fmt.Sprintf("%s: %s", carrier.CFAccessTokenHeader, tok))
 	return run("curl", cmdArgs...)
 }
 
@@ -382,11 +415,15 @@ func getAppURLFromArgs(c *cli.Context) (*url.URL, error) {
 
 // token dumps provided token to stdout
 func generateToken(c *cli.Context) error {
-	err := sentry.Init(sentry.ClientOptions{
+	accessCtx, err := newAccessContext(c.Context, accessProxyURL(c))
+	if err != nil {
+		return err
+	}
+
+	if err := sentry.Init(sentry.ClientOptions{
 		Dsn:     sentryDSN,
 		Release: c.App.Version,
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	appURL, err := getAppURLFromArgs(c)
@@ -395,7 +432,7 @@ func generateToken(c *cli.Context) error {
 		return err
 	}
 
-	appInfo, err := token.GetAppInfo(appURL)
+	appInfo, err := token.GetAppInfoContext(accessCtx, appURL)
 	if err != nil {
 		return err
 	}
@@ -433,6 +470,11 @@ func sshConfig(c *cli.Context) error {
 
 // sshGen generates a short lived certificate for provided hostname
 func sshGen(c *cli.Context) error {
+	accessCtx, err := newAccessContext(c.Context, accessProxyURL(c))
+	if err != nil {
+		return err
+	}
+
 	log := logger.CreateLoggerFromContext(c, logger.EnableTerminalLog)
 
 	// get the hostname from the cmdline and error out if its not provided
@@ -451,16 +493,16 @@ func sshGen(c *cli.Context) error {
 	fetchTokenURL := &url.URL{}
 	*fetchTokenURL = *originURL
 
-	appInfo, err := token.GetAppInfo(fetchTokenURL)
+	appInfo, err := token.GetAppInfoContext(accessCtx, fetchTokenURL)
 	if err != nil {
 		return err
 	}
-	cfdToken, err := token.FetchTokenWithRedirect(fetchTokenURL, appInfo, c.Bool(cfdflags.AutoCloseInterstitial), c.Bool(fedrampFlag), log)
+	cfdToken, err := token.FetchTokenWithRedirectContext(accessCtx, fetchTokenURL, appInfo, c.Bool(cfdflags.AutoCloseInterstitial), c.Bool(fedrampFlag), log)
 	if err != nil {
 		return err
 	}
 
-	if err := sshgen.GenerateShortLivedCertificate(originURL, cfdToken); err != nil {
+	if err := sshgen.GenerateShortLivedCertificateContext(accessCtx, originURL, cfdToken); err != nil {
 		return err
 	}
 
@@ -547,7 +589,7 @@ func isFileThere(candidate string) bool {
 // verifyTokenAtEdge checks for a token on disk, or generates a new one.
 // Then makes a request to the origin with the token to ensure it is valid.
 // Returns nil if token is valid.
-func verifyTokenAtEdge(appUrl *url.URL, appInfo *token.AppInfo, c *cli.Context, log *zerolog.Logger) error {
+func verifyTokenAtEdge(ctx context.Context, appUrl *url.URL, appInfo *token.AppInfo, c *cli.Context, log *zerolog.Logger) error {
 	headers := parseRequestHeaders(c.StringSlice(sshHeaderFlag))
 	if c.IsSet(sshTokenIDFlag) {
 		headers.Add(cfAccessClientIDHeader, c.String(sshTokenIDFlag))
@@ -557,7 +599,7 @@ func verifyTokenAtEdge(appUrl *url.URL, appInfo *token.AppInfo, c *cli.Context, 
 	}
 	options := &carrier.StartOptions{AppInfo: appInfo, OriginURL: appUrl.String(), Headers: headers, AutoCloseInterstitial: c.Bool(cfdflags.AutoCloseInterstitial), IsFedramp: c.Bool(fedrampFlag)}
 
-	if valid, err := isTokenValid(options, log); err != nil {
+	if valid, err := isTokenValid(ctx, options, log); err != nil {
 		return err
 	} else if valid {
 		return nil
@@ -567,7 +609,7 @@ func verifyTokenAtEdge(appUrl *url.URL, appInfo *token.AppInfo, c *cli.Context, 
 		return err
 	}
 
-	if valid, err := isTokenValid(options, log); err != nil {
+	if valid, err := isTokenValid(ctx, options, log); err != nil {
 		return err
 	} else if !valid {
 		return errors.New("failed to verify token")
@@ -577,8 +619,8 @@ func verifyTokenAtEdge(appUrl *url.URL, appInfo *token.AppInfo, c *cli.Context, 
 }
 
 // isTokenValid makes a request to the origin and returns true if the response was not a 302.
-func isTokenValid(options *carrier.StartOptions, log *zerolog.Logger) (bool, error) {
-	req, err := carrier.BuildAccessRequest(options, log)
+func isTokenValid(ctx context.Context, options *carrier.StartOptions, log *zerolog.Logger) (bool, error) {
+	req, err := carrier.BuildAccessRequestContext(ctx, options, log)
 	if err != nil {
 		return false, errors.Wrap(err, "Could not create access request")
 	}
@@ -593,7 +635,8 @@ func isTokenValid(options *carrier.StartOptions, log *zerolog.Logger) (bool, err
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: time.Second * 5,
+		Timeout:   time.Second * 5,
+		Transport: edgetransport.HTTPTransport(ctx),
 	}
 	resp, err := client.Do(req)
 	if err != nil {

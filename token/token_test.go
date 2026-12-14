@@ -289,14 +289,14 @@ func TestIsFedAuthDomain(t *testing.T) {
 func TestFetchMetadataJWT_ReturnsAppInfoErrorOnError(t *testing.T) {
 	t.Parallel()
 
-	_, err := fetchMetadataJWT("://invalid")
+	_, err := fetchMetadataJWT(t.Context(), "://invalid")
 	require.ErrorContains(t, err, "failed to create app info request")
 
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	serverURL := server.URL
 	server.Close()
 
-	_, err = fetchMetadataJWT(serverURL)
+	_, err = fetchMetadataJWT(t.Context(), serverURL)
 	require.ErrorContains(t, err, "failed to get app info")
 }
 
@@ -618,7 +618,7 @@ func TestFetchJWKS(t *testing.T) {
 
 			authDomain, err := url.Parse(server.URL)
 			require.NoError(t, err)
-			keySet, err := fetchJWKS(*authDomain)
+			keySet, err := fetchJWKS(t.Context(), *authDomain)
 			assert.Equal(t, accessCertPath, <-requestedPath)
 			if tc.wantErrText != "" {
 				require.ErrorContains(t, err, tc.wantErrText)
@@ -649,7 +649,7 @@ func TestFetchJWKS_DoesNotFollowRedirects(t *testing.T) {
 	authDomain, err := url.Parse(server.URL)
 	require.NoError(t, err)
 
-	keySet, err := fetchJWKS(*authDomain)
+	keySet, err := fetchJWKS(t.Context(), *authDomain)
 	require.ErrorContains(t, err, "returned status 302")
 	assert.Nil(t, keySet)
 	assert.Zero(t, redirectTargetRequests.Load())
@@ -690,7 +690,7 @@ func TestVerifyMetadataWithRetry_RefreshesCachedJWKS(t *testing.T) {
 	}
 	rawJWT := signTestMetadataJWT(t, claims, currentKey, kid)
 
-	verified, err := verifyMetadataWithRetry(rawJWT, *authDomain)
+	verified, err := verifyMetadataWithRetry(t.Context(), rawJWT, *authDomain)
 	require.NoError(t, err)
 	assert.Equal(t, claims, verified)
 	assert.Equal(t, int32(1), fetches.Load())
@@ -725,7 +725,7 @@ func TestVerifyMetadataWithRetry_DoesNotRefreshRecentCachedJWKS(t *testing.T) {
 	}
 	rawJWT := signTestMetadataJWT(t, claims, currentKey, "current-key")
 
-	verified, err := verifyMetadataWithRetry(rawJWT, *authDomain)
+	verified, err := verifyMetadataWithRetry(t.Context(), rawJWT, *authDomain)
 	assert.Nil(t, verified)
 	require.ErrorContains(t, err, "failed to verify metadata JWT signature")
 	assert.Zero(t, fetches.Load())
@@ -754,7 +754,7 @@ func TestGetJWKSWithCache_RefreshesExpiredCache(t *testing.T) {
 	expiredAt := time.Now().Add(-jwksCacheTTL - time.Second)
 	require.NoError(t, os.Chtimes(cachePath, expiredAt, expiredAt))
 
-	keySet, cachedAt, err := getJWKSWithCache(*authDomain)
+	keySet, cachedAt, err := getJWKSWithCache(t.Context(), *authDomain)
 	require.NoError(t, err)
 	assert.True(t, cachedAt.IsZero())
 	require.Len(t, keySet.Keys, 1)
@@ -798,14 +798,14 @@ func TestGetJWKSWithCache_FallsBackOnCacheErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, os.WriteFile(cachePath, []byte("not-json"), 0600))
-	fetched, _, err := getJWKSWithCache(*authDomain)
+	fetched, _, err := getJWKSWithCache(t.Context(), *authDomain)
 	require.NoError(t, err)
 	require.Len(t, fetched.Keys, 1)
 	assert.Equal(t, "test-key", fetched.Keys[0].KeyID)
 
 	require.NoError(t, os.Remove(cachePath))
 	require.NoError(t, os.Mkdir(cachePath, 0700))
-	fetched, _, err = getJWKSWithCache(*authDomain)
+	fetched, _, err = getJWKSWithCache(t.Context(), *authDomain)
 	require.NoError(t, err)
 	require.Len(t, fetched.Keys, 1)
 	assert.Equal(t, "test-key", fetched.Keys[0].KeyID)

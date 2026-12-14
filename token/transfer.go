@@ -2,6 +2,7 @@ package token
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
+
+	"github.com/cloudflare/cloudflared/edgetransport"
 )
 
 const (
@@ -20,7 +23,7 @@ const (
 	clientTimeout = time.Second * 60
 )
 
-// Test seams; production code always uses OpenBrowser and the default HTTP transport.
+// Tests can override the browser launcher and relay transport.
 var (
 	openBrowser       = OpenBrowser
 	transferTransport http.RoundTripper
@@ -36,6 +39,10 @@ var (
 // If urlFilePath is non-empty, the generated auth URL is written to that path so
 // other waiting processes can display it to the user. Pass "" to skip.
 func RunTransfer(transferURL *url.URL, appAUD, resourceName, key, value string, shouldEncrypt bool, useHostOnly bool, autoClose bool, fedramp bool, log *zerolog.Logger, urlFilePath string) ([]byte, error) {
+	return runTransfer(context.Background(), transferURL, appAUD, resourceName, key, value, shouldEncrypt, useHostOnly, autoClose, fedramp, log, urlFilePath)
+}
+
+func runTransfer(ctx context.Context, transferURL *url.URL, appAUD, resourceName, key, value string, shouldEncrypt bool, useHostOnly bool, autoClose bool, fedramp bool, log *zerolog.Logger, urlFilePath string) ([]byte, error) {
 	encrypterClient, err := NewEncrypter()
 	if err != nil {
 		return nil, err
@@ -67,7 +74,7 @@ func RunTransfer(transferURL *url.URL, appAUD, resourceName, key, value string, 
 	}
 
 	if shouldEncrypt {
-		buf, key, err := transferRequest(storeURL+"transfer/"+encrypterClient.PublicKey(), log)
+		buf, key, err := transferRequest(ctx, storeURL+"transfer/"+encrypterClient.PublicKey(), log)
 		if err != nil {
 			return nil, err
 		}
@@ -83,7 +90,7 @@ func RunTransfer(transferURL *url.URL, appAUD, resourceName, key, value string, 
 
 		resourceData = decrypted
 	} else {
-		buf, _, err := transferRequest(storeURL+encrypterClient.PublicKey(), log)
+		buf, _, err := transferRequest(ctx, storeURL+encrypterClient.PublicKey(), log)
 		if err != nil {
 			return nil, err
 		}
@@ -121,12 +128,16 @@ func buildRequestURL(baseURL *url.URL, appAUD string, key, value string, cli, us
 }
 
 // transferRequest downloads the requested resource from the request URL
-func transferRequest(requestURL string, log *zerolog.Logger) ([]byte, string, error) {
-	client := &http.Client{Timeout: clientTimeout, Transport: transferTransport}
+func transferRequest(ctx context.Context, requestURL string, log *zerolog.Logger) ([]byte, string, error) {
+	transport := transferTransport
+	if transport == nil {
+		transport = edgetransport.HTTPTransport(ctx)
+	}
+	client := &http.Client{Timeout: clientTimeout, Transport: transport}
 	const pollAttempts = 10
 	// we do "long polling" on the endpoint to get the resource.
 	for i := 0; i < pollAttempts; i++ {
-		buf, key, err := poll(client, requestURL, log)
+		buf, key, err := poll(ctx, client, requestURL, log)
 		if err != nil {
 			return nil, "", err
 		} else if len(buf) > 0 {
@@ -137,8 +148,8 @@ func transferRequest(requestURL string, log *zerolog.Logger) ([]byte, string, er
 }
 
 // poll the endpoint for the request resource, waiting for the user interaction
-func poll(client *http.Client, requestURL string, log *zerolog.Logger) ([]byte, string, error) {
-	req, err := http.NewRequest(http.MethodGet, requestURL, nil)
+func poll(ctx context.Context, client *http.Client, requestURL string, log *zerolog.Logger) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, "", err
 	}

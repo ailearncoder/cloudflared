@@ -1,6 +1,6 @@
 # Routing cloudflared behind a SOCKS5 proxy
 
-`cloudflared` can route all of its outbound traffic through a SOCKS5 proxy.
+A `cloudflared` tunnel can route outbound edge and control-plane traffic through a SOCKS5 proxy.
 This is useful in restricted networks where direct egress to the Cloudflare
 edge, DNS, and control-plane endpoints is blocked, but a SOCKS5 proxy is
 allowed.
@@ -89,3 +89,32 @@ with a clear error instead of silently bypassing the proxy.
 - When running under a proxy that only forwards TCP, ensure your environment
   can still reach the proxy host itself, and that DNS over the proxy is
   allowed (the feature uses DNS-over-HTTPS to 1.1.1.1).
+
+## Access client commands
+
+Use the same flag to proxy Access authentication and WebSocket traffic from
+`cloudflared access`. The Access client accepts `socks5://`, `socks5h://`,
+`http://`, and `https://` proxy URLs with optional credentials. SOCKS5 proxies resolve the
+destination hostname.
+
+```bash
+cloudflared access ssh --hostname ssh.example.com \
+  --edge-socks5-proxy socks5://127.0.0.1:1080
+
+cloudflared access --edge-socks5-proxy http://127.0.0.1:8080 \
+  login https://app.example.com
+
+cloudflared access curl --edge-socks5-proxy socks5://127.0.0.1:1080 \
+  https://app.example.com -I
+```
+
+The flag also works with `tcp`, `rdp`, `smb`, `token`, and `ssh-gen`. A flag on
+the subcommand takes precedence over a flag on `access` and the
+`TUNNEL_EDGE_SOCKS5_PROXY` environment variable. For `access curl`, put the
+flag before the application URL.
+
+The proxy applies to application metadata, signing keys, token requests,
+certificate signing, WebSocket connections, and requests from `access curl`.
+The browser opened for interactive login uses its own proxy settings. With no
+Access proxy configured, HTTP and WebSocket connections use the standard
+`HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment settings.

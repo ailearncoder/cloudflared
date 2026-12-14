@@ -116,7 +116,11 @@ func ssh(c *cli.Context) error {
 	}
 
 	// we could add a cmd line variable for this bool if we want the SOCK5 server to be on the client side
-	wsConn := carrier.NewWSConnection(log)
+	accessCtx, err := newAccessContext(c.Context, accessProxyURL(c))
+	if err != nil {
+		return err
+	}
+	wsConn := carrier.NewWSConnectionContext(accessCtx, log)
 
 	if c.NArg() > 0 || c.IsSet(sshURLFlag) {
 		forwarder, err := config.ValidateUrl(c, true)

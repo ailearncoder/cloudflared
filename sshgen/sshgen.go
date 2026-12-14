@@ -2,6 +2,7 @@ package sshgen
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -22,6 +23,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/cloudflare/cloudflared/config"
+	"github.com/cloudflare/cloudflared/edgetransport"
 	cfpath "github.com/cloudflare/cloudflared/token"
 )
 
@@ -56,12 +58,18 @@ var signatureAlgs = []jose.SignatureAlgorithm{jose.RS256}
 
 // GenerateShortLivedCertificate generates and stores a keypair for short lived certs
 func GenerateShortLivedCertificate(appURL *url.URL, token string) error {
+	return GenerateShortLivedCertificateContext(context.Background(), appURL, token)
+}
+
+// GenerateShortLivedCertificateContext is GenerateShortLivedCertificate using
+// ctx for the certificate signing request.
+func GenerateShortLivedCertificateContext(ctx context.Context, appURL *url.URL, token string) error {
 	fullName, err := cfpath.GenerateSSHCertFilePathFromURL(appURL, keyName)
 	if err != nil {
 		return err
 	}
 
-	cert, err := handleCertificateGeneration(token, fullName)
+	cert, err := handleCertificateGeneration(ctx, token, fullName)
 	if err != nil {
 		return err
 	}
@@ -76,16 +84,20 @@ func GenerateShortLivedCertificate(appURL *url.URL, token string) error {
 
 // handleCertificateGeneration takes a JWT and uses it build a signPayload
 // to send to the Sign endpoint with the public key from the keypair it generated
-func handleCertificateGeneration(token, fullName string) (string, error) {
+func handleCertificateGeneration(ctx context.Context, token, fullName string) (string, error) {
 	pub, err := generateKeyPair(fullName)
 	if err != nil {
 		return "", err
 	}
 
-	return SignCert(token, string(pub))
+	return signCert(ctx, token, string(pub))
 }
 
 func SignCert(token, pubKey string) (string, error) {
+	return signCert(context.Background(), token, pubKey)
+}
+
+func signCert(ctx context.Context, token, pubKey string) (string, error) {
 	if token == "" {
 		return "", errors.New("invalid token")
 	}
@@ -101,7 +113,7 @@ func SignCert(token, pubKey string) (string, error) {
 		return "", errors.Wrap(err, "failed to retrieve JWT claims")
 	}
 
-	buf, err := json.Marshal(&signPayload{
+	buf, err := json.Marshal(&signPayload{ // nolint: gosec // The Access certificate signing request carries the JWT.
 		PublicKey: pubKey,
 		JWT:       token,
 		Issuer:    claims.Issuer,
@@ -114,15 +126,21 @@ func SignCert(token, pubKey string) (string, error) {
 		res, err = mockRequest(claims.Issuer+signEndpoint, "application/json", bytes.NewBuffer(buf))
 	} else {
 		client := http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: edgetransport.HTTPTransport(ctx),
 		}
-		res, err = client.Post(claims.Issuer+signEndpoint, "application/json", bytes.NewBuffer(buf))
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, claims.Issuer+signEndpoint, bytes.NewReader(buf))
+		if reqErr != nil {
+			return "", fmt.Errorf("create certificate signing request: %w", reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, err = client.Do(req) // nolint: gosec // The Access token supplies the certificate issuer.
 	}
 
 	if err != nil {
 		return "", errors.Wrap(err, "failed to send request")
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 
 	decoder := json.NewDecoder(res.Body)
 
@@ -151,7 +169,7 @@ func generateKeyPair(fullName string) ([]byte, error) {
 		return nil, err
 	}
 	if exist {
-		return os.ReadFile(pubKeyName)
+		return os.ReadFile(pubKeyName) // nolint: gosec // The public key path comes from the local cloudflared config directory.
 	}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -190,5 +208,5 @@ func writeKey(filename string, data []byte) error {
 		return err
 	}
 
-	return os.WriteFile(filepath, data, 0600)
+	return os.WriteFile(filepath, data, 0600) // nolint: gosec // Key and certificate paths come from the local cloudflared config directory.
 }

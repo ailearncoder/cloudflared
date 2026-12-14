@@ -37,6 +37,56 @@ type TransportProvider interface {
 	Transport() *http.Transport
 }
 
+type httpTransportContextKey struct{}
+
+// WithHTTPTransport stores a transport in ctx for HTTP clients created by
+// packages that share an outbound proxy configuration.
+func WithHTTPTransport(ctx context.Context, transport http.RoundTripper) context.Context {
+	return context.WithValue(ctx, httpTransportContextKey{}, transport)
+}
+
+// HTTPTransport returns the transport stored in ctx, or nil when callers
+// should retain the standard library's default environment-aware transport.
+func HTTPTransport(ctx context.Context) http.RoundTripper {
+	transport, _ := ctx.Value(httpTransportContextKey{}).(http.RoundTripper)
+	return transport
+}
+
+// NewHTTPTransport returns an HTTP transport that dials every request through
+// proxyURL. HTTP(S) proxies use net/http's proxy support, while SOCKS5 proxies
+// reuse the same dialer as tunnel edge connections.
+func NewHTTPTransport(proxyURL string) (*http.Transport, error) {
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("malformed proxy URL")
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("proxy URL has no host")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("proxy URL must specify a proxy without a path, query, or fragment")
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	switch u.Scheme {
+	case "http", "https":
+		transport.Proxy = http.ProxyURL(u)
+	case "socks5", "socks5h":
+		if u.Port() == "" {
+			u.Host = net.JoinHostPort(u.Hostname(), "1080")
+		}
+		dialer, err := NewDialer(u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		transport.Proxy = nil
+		transport.DialContext = dialer.DialContext
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q: use http, https, socks5, or socks5h", u.Scheme)
+	}
+	return transport, nil
+}
+
 // NewDialer returns a Dialer that dials through the given SOCKS5 proxy URL, or
 // a direct dialer bound to localIP when the URL is empty. The URL may be
 // specified explicitly (e.g. "socks5://user:pass@127.0.0.1:1080"); when empty,
